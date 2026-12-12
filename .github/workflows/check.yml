@@ -28,6 +28,16 @@ jobs:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
       - run: bun run verify
+      # The Electron binary is downloaded lazily on first use and a transient CDN failure failed the macOS job
+      # (fetch failed, 12/2026). Retry the download instead of failing the whole check.
+      - name: Install the Electron binary
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5; do
+            node node_modules/electron/install.js && exit 0
+            sleep $((attempt * 15))
+          done
+          exit 1
       - name: Exercise the desktop bridge in Electron
         if: runner.os != 'Linux'
         run: bun run smoke
