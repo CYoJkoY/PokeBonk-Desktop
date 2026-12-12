@@ -88,8 +88,52 @@ jobs:
           # while the very same bundle passes in about 11 s from any writable path (issue #9).
           rm -rf /tmp/pbapp && mkdir -p /tmp/pbapp && cp -R "$app" /tmp/pbapp/
           installed=$(ls -d /tmp/pbapp/*.app | head -1)
+          hdiutil detach /tmp/pb || hdiutil detach -force /tmp/pb
           node out/tools/smoke.js "$installed/Contents/MacOS/$exe"
-          hdiutil detach /tmp/pb
+      # The Linux builds as players run them, on Ubuntu 24.04 (apparmor_restrict_unprivileged_userns = 1, like the players of issue #9): the
+      # .deb installed with apt and run from /opt as a normal user, and the AppImage, must load the game and quit by themselves. On that
+      # system the client starts itself again with --no-sandbox, so the check waits for the report file, not for the first process.
+      - name: Check the Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo none)"
+          Xvfb :99 -screen 0 1280x720x24 & export DISPLAY=:99
+          node --input-type=module -e '
+            import { createServer } from "node:http";
+            const server = createServer((_req, res) => {
+              res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+              res.end("<!doctype html><html lang=en><title>Package fixture</title><body><div id=ui><div class=screen>Package fixture</div></div></body></html>");
+            });
+            server.listen(0, "127.0.0.1", () => console.log(`http://127.0.0.1:${server.address().port}/`));
+          ' > /tmp/pb-fixture-url &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do [ -s /tmp/pb-fixture-url ] && break; sleep 0.1; done
+          fixture_url=$(cat /tmp/pb-fixture-url)
+          [ -n "$fixture_url" ] || { echo "Loopback fixture did not start"; exit 1; }
+          check() {
+            local dir=$1; shift
+            "$@" --url="$fixture_url" --selftest="$dir" --selftest-wait=1000 --selftest-deadline=30000 > "$dir.log" 2>&1 &
+            for i in $(seq 1 120); do [ -f "$dir/report.json" ] && break; sleep 1; done
+            [ -f "$dir/report.json" ] || { echo "Self-test did not finish: $*"; tail -40 "$dir.log"; exit 1; }
+            sleep 2; cat "$dir/report.json"
+            node -e '
+              const assert = require("node:assert/strict");
+              const report = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+              assert.notEqual(report.loaded, false);
+              assert.equal(report.url, process.argv[2]);
+              assert.equal(report.graphics.angle, "auto");
+              assert.equal(report.graphics.angleSwitch, null);
+              assert.equal(report.graphics.useAngleSwitch, null);
+              assert.ok(report.webgl.desktop.includes("setDisplay"));
+            ' "$dir/report.json" "$fixture_url"
+          }
+          sudo apt-get install -y -qq ./release/*-amd64.deb > /dev/null
+          check /tmp/st-deb "$(readlink -f /usr/bin/PokeBonk || ls /opt/*/PokeBonk | head -1)"
+          img=$(ls release/*-x86_64.AppImage | head -1); chmod +x "$img"
+          export APPIMAGE_EXTRACT_AND_RUN=1; check /tmp/st-appimage "$img"
       - uses: actions/upload-artifact@v4
         with:
           name: pokebonk-${{ runner.os }}

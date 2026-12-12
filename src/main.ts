@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { anglesFor, parseDisplayPatch, SPLASH_ART, type Angle, type ClientCfg, type DisplayPatch, isRecord } from './config';
+import { anglesFor, angleFallback, angleSelection, parseDisplayPatch, SPLASH_ART, type Angle, type ClientCfg, type DisplayPatch, isRecord } from './config';
 import { createNavigationPolicy } from './navigation';
 import { fileSettings } from './settings';
 import { desktopBridge } from './bridge';
@@ -93,8 +93,6 @@ const writeCfg = (patch: Partial<ClientCfg>) => settings.write(patch);
  * choice (Direct3D 11 on Windows, Metal on macOS, OpenGL on Linux); some drivers crash or draw black with it and run
  * fine with another. A Chromium switch, so it applies on the next launch, like V-Sync.
  */
-/** The backend to offer after the GPU process keeps crashing with the current one. */
-const angleFallback = (a: Angle): Angle => (process.platform === 'win32' ? (a === 'gl' ? 'd3d11' : 'gl') : process.platform === 'darwin' ? (a === 'gl' ? 'metal' : 'gl') : (a === 'vulkan' ? 'gl' : 'vulkan'));
 const ANGLE_NAMES: Record<Angle, string> = { auto: 'Auto', d3d11: 'Direct3D 11', gl: 'OpenGL', vulkan: 'Vulkan', metal: 'Metal' };
 
 /**
@@ -113,9 +111,53 @@ function linuxNeedsNoSandbox() {
   // An AppImage on a system with an old kernel without user namespaces at all.
   return !!process.env.APPIMAGE && !existsSync('/proc/self/ns/user');
 }
-if (linuxNeedsNoSandbox() || process.argv.includes('--no-sandbox')) app.commandLine.appendSwitch('no-sandbox');
+/**
+ * It has to be on the real command line. Chromium starts its zygote (the process every page is forked from, already inside the namespace
+ * sandbox) before this file runs, so `appendSwitch('no-sandbox')` from here reached the children's command lines but not the zygote: on
+ * Ubuntu 24.04+ with the .deb, every renderer died at once with «Creating shared memory in /dev/shm failed: No such process» and the
+ * window stayed black, while `PokeBonk --no-sandbox` typed by hand worked (pokebonk-app issue #9). So the client starts itself again with
+ * the flag: one extra launch of a few hundred ms, only on those systems. An AppImage is relaunched from its file (`APPIMAGE`): its mount
+ * goes away when this process ends.
+ */
+const RELAUNCH_NO_SANDBOX = linuxNeedsNoSandbox() && !process.argv.includes('--no-sandbox');
+if (RELAUNCH_NO_SANDBOX) {
+  app.relaunch({ execPath: process.env.APPIMAGE || process.execPath, args: [...process.argv.slice(1), '--no-sandbox'] });
+  app.exit(0);
+}
+if (process.argv.includes('--no-sandbox')) app.commandLine.appendSwitch('no-sandbox');
 
-const launchCfg = readCfg();
+if (!SELFTEST && !RELAUNCH_NO_SANDBOX && !app.requestSingleInstanceLock()) app.exit(0);
+
+let launchCfg = readCfg();
+const diagnosticAngle = SELFTEST ? arg('selftest-angle') : undefined;
+if (diagnosticAngle !== undefined) {
+  const angle = ANGLES.find(candidate => candidate === diagnosticAngle);
+  if (!angle) {
+    console.error(`[selftest] Unsupported graphics backend: ${diagnosticAngle}. Available: ${ANGLES.join(', ')}`);
+    app.exit(2);
+  } else launchCfg = { ...launchCfg, angle };
+}
+// A backend the player picked is on trial until the game has run for a while with it (`angleTrialOk`): if the last launch with it ended
+// before that (a black window with no way to reach Ajustes, a GPU process that dies at once), this launch goes back to Automático and the
+// choice is cleared.
+if (!SELFTEST && launchCfg.angle !== 'auto') {
+  if (launchCfg.angleTrial) { writeCfg({ angle: 'auto', angleTrial: 0 }); launchCfg = { ...launchCfg, angle: 'auto', angleTrial: 0 }; }
+  else writeCfg({ angleTrial: Date.now() });
+}
+/**
+ * Confirms the trial only after the game reaches its first screen without «No conseguimos arrancar el 3D» (`.gl-help`). The offline
+ * page and a still-loading game do not prove the graphics backend works. Checked again every 25 s until the game reaches that screen.
+ */
+const angleTrialOk = () => {
+  if (launchCfg.angle === 'auto') return;
+  const wc = win && !win.isDestroyed() ? win.webContents : null;
+  if (!wc) return void setTimeout(angleTrialOk, 25000).unref?.();
+  if (!sameSite(wc.getURL())) return void setTimeout(angleTrialOk, 25000).unref?.();
+  void wc.executeJavaScript(`!!document.querySelector('.gl-help') || !document.querySelector('#ui > .screen')`, true).catch(() => true).then((bad) => {
+    if (bad) setTimeout(angleTrialOk, 25000).unref?.();
+    else writeCfg({ angleTrial: 0 });
+  });
+};
 // V-Sync stays on whatever the saved setting says (2026-10-31): with `disable-gpu-vsync` + `disable-frame-rate-limit`
 // requestAnimationFrame fired thousands of times a second and the game crawled while the FPS counter said hundreds
 // (docs/RUNTIME.md). The web game no longer offers the option and switches old clients back on (src/core/desktop.ts).
@@ -144,14 +186,13 @@ function preferDedicatedGpuOnWindows() {
   }
 }
 preferDedicatedGpuOnWindows();
-// Linux with two GPUs (Mesa): render on the discrete one. A single-GPU machine ignores it.
+// Linux with two GPUs (Mesa): render on the discrete one. A single-GPU machine ignores it. The launcher's own value is kept
+// first: the self-test report has to tell an inherited DRI_PRIME from the one the client filled in (issue #11).
+const inheritedDriPrime = process.env.DRI_PRIME ?? null;
 if (process.platform === 'linux' && !process.env.DRI_PRIME) process.env.DRI_PRIME = '1';
 
 app.setName('PokéBonk');
 if (process.platform === 'win32') app.setAppUserModelId('com.pokebonk.desktop');
-
-// One window: a second launch brings the first one forward (two would share the same save and fight over it).
-if (!SELFTEST && !app.requestSingleInstanceLock()) app.exit(0);
 
 // ---------------- window state ----------------
 const stateFile = () => join(app.getPath('userData'), 'window.json');
@@ -177,8 +218,20 @@ function saveState(win: BrowserWindow) {
 
 /** The language the game shows (its <html lang>), else the system's. */
 async function langNow(wc: WebContents | undefined): Promise<Lang> {
-  try { if (wc && !wc.isDestroyed()) return langOf(await wc.executeJavaScript('document.documentElement.lang', true)); } catch { /* page not ready */ }
-  return langOf(app.getPreferredSystemLanguages()[0] ?? app.getLocale());
+  try {
+    if (wc && !wc.isDestroyed()) {
+      const l = langOf(await wc.executeJavaScript('document.documentElement.lang', true));
+      // Remembered for the next launch: the loading screen shows before the page can tell its language.
+      if (readCfg().lang !== l) writeCfg({ lang: l });
+      return l;
+    }
+  } catch { /* page not ready */ }
+  return startLang();
+}
+/** Language for the loading screen: the one the game showed last time, else the system's. */
+function startLang(): Lang {
+  const saved = readCfg().lang;
+  return saved ? langOf(saved) : langOf(app.getPreferredSystemLanguages()[0] ?? app.getLocale());
 }
 
 // ---------------- the window ----------------
@@ -211,7 +264,7 @@ function createWindow() {
   if (st.maximized) w.maximize();
   // The loading screen goes up at once (a local page), and the window shows with it: no blank window while
   // pokebonk.com answers. Without it (self-test), the window shows with the game's first paint.
-  if (SPLASH) showSplash(w, langOf(app.getPreferredSystemLanguages()[0] ?? app.getLocale()), () => w.show());
+  if (SPLASH) showSplash(w, startLang(), () => w.show());
   else w.once('ready-to-show', () => w.show());
   // Every load of the game (reload, recovery after a crash) gets the loading screen again, until its menu is up.
   wc.on('did-start-navigation', (d) => {
@@ -270,7 +323,7 @@ function createWindow() {
 
   // Leaving during a run: the game's beforeunload asks, and Electron shows nothing by itself. Our own dialog.
   // The handler must answer at once (no await), so the game's language is kept up to date beforehand.
-  let lang: Lang = langOf(app.getPreferredSystemLanguages()[0] ?? app.getLocale());
+  let lang: Lang = startLang();
   const readLang = () => { void langNow(wc).then((l) => { lang = l; }); };
   wc.on('did-finish-load', readLang);
   w.on('focus', readLang);
@@ -459,13 +512,13 @@ function watchGpu() {
   app.on('child-process-gone', (_e, d) => {
     if (d.type !== 'GPU' || d.reason === 'clean-exit' || quitting || offered || ++crashes < 3 || !win) return;
     offered = true;
-    const w = win, next = angleFallback(launchCfg.angle === 'auto' ? (process.platform === 'win32' ? 'd3d11' : process.platform === 'darwin' ? 'metal' : 'gl') : launchCfg.angle);
+    const w = win, next = angleFallback(process.platform, launchCfg.angle === 'auto' ? (process.platform === 'win32' ? 'd3d11' : process.platform === 'darwin' ? 'metal' : 'gl') : launchCfg.angle);
     void langNow(w.webContents).then(async (l) => {
       const { response } = await dialog.showMessageBox(w, {
         type: 'warning', title: 'PokéBonk', message: tr(l, 'gpuTitle'), detail: tr(l, 'gpuBody', { b: ANGLE_NAMES[next] }),
         buttons: [tr(l, 'gpuTry'), tr(l, 'later')], defaultId: 0, cancelId: 1, noLink: true,
       });
-      if (response === 0) { writeCfg({ angle: next }); app.relaunch(); w.close(); }
+      if (response === 0) { writeCfg(angleSelection(next)); app.relaunch(); w.close(); }
     });
   });
 }
@@ -539,7 +592,7 @@ async function setDisplay(w: BrowserWindow, p: DisplayPatch) {
   const cfg: Partial<ClientCfg> = {};
   if (p.discord !== undefined) cfg.discord = p.discord;
   if (p.vsync !== undefined) cfg.vsync = p.vsync;
-  if (p.angle !== undefined) cfg.angle = p.angle;
+  if (p.angle !== undefined) Object.assign(cfg, angleSelection(p.angle));
   if (Object.keys(cfg).length) writeCfg(cfg);
   if (p.discord !== undefined) presence.enable(p.discord);
   if (p.monitor !== undefined) {
@@ -680,7 +733,7 @@ function selftest(w: BrowserWindow, dir: string) {
     const webgl = await w.webContents.executeJavaScript(`(() => {
       const gl = document.createElement('canvas').getContext('webgl2', { powerPreference: 'high-performance' });
       const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
-      return { renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null, ua: navigator.userAgent,
+      return { available: !!gl, renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null, ua: navigator.userAgent,
         desktop: typeof pokebonkDesktop === 'object' ? Object.keys(pokebonkDesktop).join(',') + ' ' + pokebonkDesktop.version + ' ' + pokebonkDesktop.platform : null, lang: document.documentElement.lang,
         screen: innerWidth + 'x' + innerHeight + '@' + devicePixelRatio, keyboardLock: !!(navigator.keyboard && navigator.keyboard.lock) };
     })()`, true).catch((e) => ({ error: String(e) }));
@@ -689,7 +742,21 @@ function selftest(w: BrowserWindow, dir: string) {
     const script = js ? await w.webContents.executeJavaScript(`(async () => { ${readFileSync(js, 'utf8')} })()`, true).catch((e) => ({ error: String(e) })) : undefined;
     clearInterval(metricsTimer);
     if (metricsTimer !== undefined) sample();
-    const report = { splashGoneMs, splashPage: await readSplashPage(), script, version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome, url: w.webContents.getURL(),
+    const graphics = {
+      angle: launchCfg.angle,
+      // What the client itself asked for: null on Automatic, which appends no switch at all. `useAngleSwitch` below is the
+      // switch on the browser process's command line, so a missing one there can be told apart from Automatic.
+      angleSwitch: launchCfg.angle === 'auto' ? null : launchCfg.angle,
+      useAngleSwitch: app.commandLine.getSwitchValue('use-angle') || null,
+      linux: process.platform === 'linux' ? {
+        driPrime: process.env.DRI_PRIME ?? null,
+        // What the launching shell had: null means absent; both absent and empty values are defaulted to 1 by the client.
+        driPrimeInherited: inheritedDriPrime,
+        sessionType: process.env.XDG_SESSION_TYPE ?? null,
+        ozonePlatformSwitch: app.commandLine.getSwitchValue('ozone-platform') || null,
+      } : null,
+    };
+    const report = { splashGoneMs, splashPage: await readSplashPage(), script, version: app.getVersion(), noSandbox: app.commandLine.hasSwitch('no-sandbox'), electron: process.versions.electron, chrome: process.versions.chrome, url: w.webContents.getURL(), graphics,
       gpuFeatures: app.getGPUFeatureStatus(), gpu: await app.getGPUInfo('complete').then((g: any) => ({ active: g.gpuDevice?.find((d: any) => d.active)?.deviceString, gl: g.auxAttributes?.glImplementationParts })).catch(() => null), webgl };
     const measurements = metricsTimer === undefined ? undefined : {
       samples: metrics, capped: metrics.length >= SELFTEST_METRICS.maxSamples, work: selftestWork,
@@ -722,10 +789,11 @@ app.whenReady().then(() => {
     Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { label: 'View', submenu: [{ role: 'togglefullscreen' }] }, { role: 'windowMenu' }]));
   } else Menu.setApplicationMenu(null);
   permissions();
-  watchGpu();
+  if (!SELFTEST) watchGpu();
   createWindow();
   if (!SELFTEST) {
-    presence.set(baseActivity(langOf(app.getPreferredSystemLanguages()[0] ?? app.getLocale())));
+    setTimeout(angleTrialOk, 25000).unref?.();
+    presence.set(baseActivity(startLang()));
     presence.enable(readCfg().discord);
     startUpdater(() => win, () => { quitting = true; }, bridge, distribution.updates);
   }

@@ -21,6 +21,10 @@ test('settings adapter preserves existing values, reports corruption and recover
     expect(errors).toHaveLength(1);
     store.write({ angle: 'd3d11' });
     expect(store.read().angle).toBe('d3d11');
+    // Round-trips through parseConfig, so the trial and the remembered language must survive a write of anything else.
+    store.write({ angleTrial: 123, lang: 'it' });
+    store.write({ discord: true });
+    expect(store.read()).toMatchObject({ angleTrial: 123, lang: 'it' });
   } finally {
     if (dirname(resolve(root)) !== resolve(tmpdir()) || !root.includes('pokebonk-settings-')) throw new Error('Invalid test cleanup path');
     rmSync(root, { recursive: true });

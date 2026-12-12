@@ -29,6 +29,7 @@ export function startBootWatch(options: BootWatchOptions): BootWatch {
   let active = true;
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   const since = options.now();
 
   const stop = (): void => {
@@ -36,13 +37,12 @@ export function startBootWatch(options: BootWatchOptions): BootWatch {
     active = false;
     generation++;
     options.onEnd();
-    if (timer !== undefined) {
-      options.cancelTimer(timer);
-      timer = undefined;
-    }
+    if (timer !== undefined) { options.cancelTimer(timer); timer = undefined; }
+    if (deadline !== undefined) { options.cancelTimer(deadline); deadline = undefined; }
   };
 
   const tick = async (): Promise<void> => {
+    timer = undefined;
     if (!active || !options.isActive()) {
       stop();
       return;
@@ -54,7 +54,8 @@ export function startBootWatch(options: BootWatchOptions): BootWatch {
     } catch {
       observation = null;
     }
-    if (!active || current !== generation || !options.isActive()) return;
+    if (!active || current !== generation) return;
+    if (!options.isActive()) { stop(); return; }
     if (observation?.screen) {
       options.onScreen();
       stop();
@@ -68,14 +69,17 @@ export function startBootWatch(options: BootWatchOptions): BootWatch {
     if (observation?.p !== undefined) {
       options.onProgress(options.progressBase + options.progressSpan * observation.p, observation.label);
     }
-    if (options.now() - since > options.timeoutMs) {
-      options.onTimeout();
-      stop();
-      return;
-    }
     timer = options.schedule(() => { void tick(); }, options.pollMs);
   };
 
+  // An independent deadline: a read that never settles must not hold the timeout back.
+  deadline = options.schedule(() => {
+    deadline = undefined;
+    if (!active) return;
+    if (!options.isActive()) { stop(); return; }
+    options.onTimeout();
+    stop();
+  }, Math.max(0, options.timeoutMs - (options.now() - since)));
   void tick();
   return { cancel: stop };
 }

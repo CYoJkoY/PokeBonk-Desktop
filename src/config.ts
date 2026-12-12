@@ -1,11 +1,19 @@
 /** Framework-independent, backwards-compatible client settings schema. */
 export type Angle = 'auto' | 'd3d11' | 'gl' | 'vulkan' | 'metal';
-export type ClientCfg = { vsync: boolean; angle: Angle; lastArt?: string; discord: boolean };
+export type ClientCfg = { vsync: boolean; angle: Angle; lastArt?: string; discord: boolean; angleTrial?: number; lang?: string };
 export const DEFAULT_CONFIG: Readonly<ClientCfg> = { vsync: true, angle: 'auto', discord: true };
 export const SPLASH_ART = ['forest', 'coast', 'glacier', 'desert', 'horde'] as const;
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 export function anglesFor(platform: string): Angle[] {
-  return platform === 'win32' ? ['auto', 'd3d11', 'gl', 'vulkan'] : platform === 'darwin' ? ['auto', 'metal', 'gl'] : ['auto', 'gl', 'vulkan'];
+  return platform === 'win32' ? ['auto', 'd3d11', 'gl', 'vulkan'] : platform === 'darwin' ? ['auto', 'metal'] : ['auto', 'gl', 'vulkan'];
+}
+/** The backend to offer after the GPU process keeps crashing with the current one. */
+export function angleFallback(platform: string, a: Angle): Angle {
+  return platform === 'win32' ? (a === 'gl' ? 'd3d11' : 'gl') : platform === 'darwin' ? (a === 'metal' ? 'auto' : 'metal') : (a === 'vulkan' ? 'gl' : 'vulkan');
+}
+/** A newly selected backend must start its own trial on the next launch. */
+export function angleSelection(angle: Angle): Pick<ClientCfg, 'angle' | 'angleTrial'> {
+  return { angle, angleTrial: 0 };
 }
 export function parseConfig(value: unknown, angles: readonly Angle[]): ClientCfg {
   const v = isRecord(value) ? value : {};
@@ -14,6 +22,9 @@ export function parseConfig(value: unknown, angles: readonly Angle[]): ClientCfg
     discord: typeof v.discord === 'boolean' ? v.discord : DEFAULT_CONFIG.discord,
     angle: angles.includes(v.angle as Angle) ? v.angle as Angle : 'auto',
     ...(SPLASH_ART.some(a => a === v.lastArt) ? { lastArt: v.lastArt as string } : {}),
+    // A graphics backend on trial (main.ts) and the language the game showed last time (the loading screen).
+    ...(typeof v.angleTrial === 'number' && Number.isFinite(v.angleTrial) ? { angleTrial: v.angleTrial } : {}),
+    ...(typeof v.lang === 'string' && v.lang.length <= 16 ? { lang: v.lang } : {}),
   };
 }
 export type DisplayPatch = { mode?: 'fullscreen' | 'window'; size?: string; monitor?: number; vsync?: boolean; angle?: Angle; discord?: boolean };

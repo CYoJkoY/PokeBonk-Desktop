@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { anglesFor, parseConfig, parseDisplayPatch } from '../src/config';
+import { angleFallback, angleSelection, anglesFor, parseConfig, parseDisplayPatch } from '../src/config';
 import { createNavigationPolicy } from '../src/navigation';
 import { parseDistribution } from '../src/distribution';
 import { parseWindowState } from '../src/window-state';
@@ -28,6 +28,11 @@ describe('settings contracts', () => {
     expect(parseConfig({ vsync: 'false', discord: 0, angle: 'metal', lastArt: '../x' }, angles)).toEqual({ vsync: true, discord: true, angle: 'auto' });
     expect(parseConfig(null, angles)).toEqual({ vsync: true, discord: true, angle: 'auto' });
   });
+  test('keeps the backend trial and the remembered language', () => {
+    expect(parseConfig({ angle: 'gl', angleTrial: 1_700_000_000_000, lang: 'it' }, angles)).toEqual({ vsync: true, discord: true, angle: 'gl', angleTrial: 1_700_000_000_000, lang: 'it' });
+    expect(parseConfig({ angleTrial: 'soon', lang: 42 }, angles)).toEqual({ vsync: true, discord: true, angle: 'auto' });
+    expect(parseConfig({ angleTrial: Infinity, lang: 'x'.repeat(17) }, angles)).toEqual({ vsync: true, discord: true, angle: 'auto' });
+  });
   for (const [i, value] of [null, [], 'window', { discord: 'false' }, { vsync: 1 }, { monitor: -1 }, { monitor: 0.5 }, { monitor: Infinity }, { size: '0x0' }, { size: '9999x9999' }, { mode: 'other' }, { angle: 'metal' }, { unknown: true }].entries()) {
     test(`rejects invalid request ${i} before effects`, () => expect(() => parseDisplayPatch(value, angles)).toThrow());
   }
@@ -37,8 +42,19 @@ describe('settings contracts', () => {
     expect(parseDisplayPatch({ size: 'max' }, angles)).toEqual({ size: 'max' });
   });
   test('platform backends remain explicit', () => {
-    expect(anglesFor('darwin')).toEqual(['auto', 'metal', 'gl']);
+    expect(anglesFor('darwin')).toEqual(['auto', 'metal']);
     expect(anglesFor('linux')).toEqual(['auto', 'gl', 'vulkan']);
+  });
+  test('the fallback backend stays inside each platform list', () => {
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const list = anglesFor(platform);
+      for (const a of list) expect(list).toContain(angleFallback(platform, a));
+    }
+    expect(angleFallback('darwin', 'metal')).toBe('auto');
+    expect(angleFallback('darwin', 'auto')).toBe('metal');
+  });
+  test('selecting a backend clears any previous launch trial', () => {
+    expect(angleSelection('gl')).toEqual({ angle: 'gl', angleTrial: 0 });
   });
 });
 test('distribution is validated and updates require an explicit boolean', () => {

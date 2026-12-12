@@ -2,7 +2,7 @@
  * `bun run smoke`: starts the real Electron client against loopback pages and checks what the pages and the client wrote.
  * Three page flows are covered: the game window with the preload bridge, the offline page the client shows when the game
  * does not answer, and the loading screen. Every local page runs a compiled `<script src>`, so its CSP has to allow it and
- * the relative path has to resolve. Everything it produces stays under `out/`.
+ * the relative path has to resolve. Outputs go under one disposable run directory.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,15 +12,19 @@ import assert from 'node:assert/strict';
 import { electronBinary } from './electron-binary';
 import { readJson, record } from './json';
 import { packageVersion, ROOT } from './repo-root';
+import type { Angle } from '../config';
 
 const GAME_PAGE = '<!doctype html><html lang=en><title>Desktop smoke fixture</title><body><div id=ui><div class=screen>Desktop bridge smoke test</div></div></body></html>';
+const TEST_ANGLE = process.platform === 'darwin' ? 'metal' : 'gl';
+const DIAGNOSTIC_ANGLE = process.platform === 'win32' ? 'd3d11' : TEST_ANGLE;
+const SAVED_ANGLE: Angle = process.platform === 'darwin' ? 'metal' : 'vulkan';
 // Runs in the page, inside the async wrapper of --selftest-js, after the preload exposed pokebonkDesktop.
 const BRIDGE_PROBE = `
     const api = window.pokebonkDesktop;
     const before = await api.display();
     let invalidRejected = false;
     try { await api.setDisplay({ discord: 'false' }); } catch { invalidRejected = true; }
-    const after = await api.setDisplay({ mode: 'window', size: '1280x720', discord: false, vsync: false, angle: 'gl' });
+    const after = await api.setDisplay({ mode: 'window', size: '1280x720', discord: false, vsync: false, angle: ${JSON.stringify(TEST_ANGLE)} });
     const unsubscribe = api.update.onChange(() => {});
     const unsubscribeAvailable = typeof unsubscribe === 'function';
     unsubscribe();
@@ -84,12 +88,13 @@ async function refusedUrl(): Promise<string> {
   return url;
 }
 
-type ClientRun = { url: string; output: string; probe?: string; wait?: number; splash?: boolean };
+type ClientRun = { url: string; output: string; probe?: string; wait?: number; splash?: boolean; angle?: Angle };
 
 /** The self-test reports by itself after this long, so a stuck client is a report, not a silent kill. */
 const CLIENT_DEADLINE_MS = 30_000;
 /** Its own hard limit, above the deadline: a client that ignores the deadline is killed and the log says where it stopped. */
 const CLIENT_TIMEOUT_MS = 45_000;
+const SMOKE_ROOT = join(ROOT, process.env.POKEBONK_SMOKE_DIR ?? join('out', `smoke-${Date.now()}`));
 
 /** The client's own output, kept next to its report: on a failure it is all the run has to say for itself. */
 function clientLog(output: string): string {
@@ -126,11 +131,13 @@ function failureDetail(output: string, code: number | null): string {
 }
 
 /** Runs the real client (or the packaged executable) on `url` until it writes the self-test report. */
-async function runClient({ url, output, probe, wait = 1000, splash = false }: ClientRun): Promise<Record<string, unknown>> {
+async function runClient({ url, output, probe, wait = 1000, splash = false, angle }: ClientRun): Promise<Record<string, unknown>> {
   mkdirSync(output, { recursive: true });
   const packaged = process.argv[2];
   const args = [...(packaged ? [] : [ROOT]), `--url=${url}`, `--selftest=${output}`, `--selftest-wait=${wait}`,
     `--selftest-deadline=${CLIENT_DEADLINE_MS}`];
+  if (process.platform === 'darwin') args.push('--use-mock-keychain');
+  if (angle !== undefined) args.push(`--selftest-angle=${angle}`);
   if (probe) {
     const probeFile = join(output, 'probe.js');
     writeFileSync(probeFile, probe);
@@ -164,10 +171,17 @@ async function runClient({ url, output, probe, wait = 1000, splash = false }: Cl
 function checkBridgeReport(report: Record<string, unknown>, script: Record<string, unknown>): void {
   assert.equal(script.version, packageVersion());
   assert.equal(script.invalidRejected, true);
+  const before = record(script.before, 'report.script.before');
+  assert.equal(before.angle, DIAGNOSTIC_ANGLE);
+  assert.equal(before.angleNext, SAVED_ANGLE);
+  const graphics = record(report.graphics, 'report.graphics');
+  assert.equal(graphics.angle, DIAGNOSTIC_ANGLE);
+  assert.equal(graphics.angleSwitch, DIAGNOSTIC_ANGLE);
+  assert.equal(graphics.useAngleSwitch, DIAGNOSTIC_ANGLE);
   const after = record(script.after, 'report.script.after');
   assert.equal(after.discord, false);
   assert.equal(after.vsyncNext, false);
-  assert.equal(after.angleNext, 'gl');
+  assert.equal(after.angleNext, TEST_ANGLE);
   assert.equal(after.mode, 'window');
   assert.equal(script.fullscreen, false);
   assert.equal(script.unsubscribeAvailable, true);
@@ -179,7 +193,8 @@ function checkPersistedProfile(output: string, script: Record<string, unknown>):
   const settings = readJson(join(output, 'profile', 'client.json'), 'client.json');
   assert.equal(settings.discord, false);
   assert.equal(settings.vsync, false);
-  assert.equal(settings.angle, 'gl');
+  assert.equal(settings.angle, TEST_ANGLE);
+  assert.equal(settings.angleTrial, 0);
   const bounds = readJson(join(output, 'profile', 'window.json'), 'window.json');
   const observed = record(script.windowBounds, 'report.script.windowBounds');
   // Compare observed logical bounds, including native decorations and clamping.
@@ -193,10 +208,11 @@ function checkPersistedProfile(output: string, script: Record<string, unknown>):
 }
 
 async function checkGameWindow(): Promise<void> {
-  const output = join(ROOT, 'out', `smoke-${Date.now()}`);
+  const output = join(SMOKE_ROOT, 'bridge');
   mkdirSync(join(output, 'profile'), { recursive: true });
   writeFileSync(join(output, 'profile', 'window.json'), JSON.stringify({ width: 960, height: 540, fullscreen: false }));
-  const report = await serve(GAME_PAGE, (url) => runClient({ url, probe: BRIDGE_PROBE, output }));
+  writeFileSync(join(output, 'profile', 'client.json'), JSON.stringify({ angle: SAVED_ANGLE, angleTrial: 1 }));
+  const report = await serve(GAME_PAGE, (url) => runClient({ url, probe: BRIDGE_PROBE, output, angle: DIAGNOSTIC_ANGLE }));
   const script = record(report.script, 'report.script');
   checkBridgeReport(report, script);
   checkPersistedProfile(output, script);
@@ -205,7 +221,7 @@ async function checkGameWindow(): Promise<void> {
 
 /** The page has to run its compiled script: a broken `<script src>` or a CSP that drops `file:` leaves it blank. */
 async function checkOfflinePage(): Promise<void> {
-  const output = join(ROOT, 'out', `smoke-offline-${Date.now()}`);
+  const output = join(SMOKE_ROOT, 'offline');
   const report = await runClient({ url: await refusedUrl(), probe: OFFLINE_PROBE, output });
   const page = record(report.script, 'report.script');
   assert.equal(page.copiedQuery, true, 'The offline page did not run out/pages/offline.js');
@@ -213,6 +229,17 @@ async function checkOfflinePage(): Promise<void> {
   assert.equal(page.hasBridge, true, 'The offline page has no preload bridge');
   assert.ok(typeof page.title === 'string' && page.title.length > 0, 'The offline page has no title');
   assert.ok(typeof page.lang === 'string' && page.lang.length > 0, 'The offline page has no lang');
+  // Automatic is the default and appends no switch: the report must say so explicitly, not leave it ambiguous with a
+  // switch that failed to reach Chromium (issue #11 is diagnosed from exactly this report).
+  const graphics = record(report.graphics, 'report.graphics');
+  assert.equal(graphics.angle, 'auto');
+  assert.equal(graphics.angleSwitch, null);
+  assert.equal(graphics.useAngleSwitch, null);
+  // The client fills in DRI_PRIME=1 only when the launcher left it unset: the report must say which one it was (#11).
+  if (process.platform === 'linux') {
+    const linux = record(graphics.linux, 'report.graphics.linux');
+    assert.equal(linux.driPrime, linux.driPrimeInherited || '1');
+  } else assert.equal(graphics.linux, null);
   console.log(`Offline page passed: ${output}`);
 }
 
@@ -221,7 +248,7 @@ async function checkOfflinePage(): Promise<void> {
  * client puts in the query, load its illustration and answer window.pb while src/main.ts drives the boot.
  */
 async function checkSplashPage(): Promise<void> {
-  const output = join(ROOT, 'out', `smoke-splash-${Date.now()}`);
+  const output = join(SMOKE_ROOT, 'splash');
   // Long enough for the illustration and for the boot's bar, which src/main.ts sets on dom-ready and then follows.
   const report = await serve(BOOT_PAGE, (url) => runClient({ url, output, splash: true, wait: 4000 }));
   const page = record(report.splashPage, 'report.splashPage');
